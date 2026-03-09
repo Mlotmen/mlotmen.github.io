@@ -743,6 +743,88 @@
     fetchBtn.disabled = false;
   });
 
+  /* ── Audio delay fix ──────────────────────────────────────────────────────
+   * TikTok embeds a negative media_time in the MP4 edit list (elst box) that
+   * makes every player except TikTok itself start the audio late.
+   * This function clones the raw ArrayBuffer, finds every elst box, and zeros
+   * out any negative media_time entry — no libraries, no special headers needed.
+   * ───────────────────────────────────────────────────────────────────────── */
+  function fixAudioDelay(srcBuffer) {
+    // Work on a copy so we never mutate the original
+    const buf  = srcBuffer.slice(0);
+    const u8   = new Uint8Array(buf);
+    const view = new DataView(buf);
+
+    for (let i = 4; i < u8.length - 4; i++) {
+      // Look for the four bytes 'e','l','s','t'
+      if (u8[i]   !== 0x65 || u8[i+1] !== 0x6C ||
+          u8[i+2] !== 0x73 || u8[i+3] !== 0x74) continue;
+
+      // i is the start of the type field; the full-box header follows:
+      //   i+0..3  = type  'elst'
+      //   i+4     = version (0 or 1)
+      //   i+5..7  = flags
+      //   i+8..11 = entry_count (uint32 big-endian)
+      const version    = u8[i + 4];
+      const entryCount = view.getUint32(i + 8, false);
+      let   ptr        = i + 12; // first entry starts here
+
+      for (let e = 0; e < entryCount; e++) {
+        if (version === 1) {
+          // v1: segment_duration(8) + media_time(8, int64) + media_rate(4) = 20 bytes
+          // media_time high word is at ptr+8 — negative if the high int32 < 0
+          const hi = view.getInt32(ptr + 8, false);
+          if (hi < 0) {
+            view.setInt32(ptr + 8, 0, false); // high word
+            view.setUint32(ptr + 12, 0, false); // low word
+          }
+          ptr += 20;
+        } else {
+          // v0: segment_duration(4) + media_time(4, int32) + media_rate(4) = 12 bytes
+          const mt = view.getInt32(ptr + 4, false);
+          if (mt < 0) view.setInt32(ptr + 4, 0, false);
+          ptr += 12;
+        }
+      }
+    }
+
+    return buf;
+  }
+
+  /* Helper: fetch with streaming progress, then fix audio, return blob */
+  async function fetchAndFix(url, onProgress) {
+    const response = await fetch(url, { mode: 'cors' });
+    if (!response.ok) throw new Error('Fetch failed: ' + response.status);
+
+    const contentLength = +response.headers.get('content-length') || 0;
+    const reader = response.body.getReader();
+    const chunks = [];
+    let loaded = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      loaded += value.length;
+      const pct = contentLength
+        ? Math.min(88, (loaded / contentLength) * 100)
+        : Math.min(80, 5 + loaded / 70000);
+      onProgress(pct);
+    }
+
+    onProgress(92);
+
+    // Assemble chunks → fix audio delay → return blob
+    const totalLen = chunks.reduce((s, c) => s + c.length, 0);
+    const merged   = new Uint8Array(totalLen);
+    let   offset   = 0;
+    for (const c of chunks) { merged.set(c, offset); offset += c.length; }
+
+    const fixed = fixAudioDelay(merged.buffer);
+    onProgress(100);
+    return new Blob([fixed], { type: 'video/mp4' });
+  }
+
   /* Button clicks */
   dlHD.addEventListener('click', () => startDownload(hdUrl, 'hd', hdProg, dlHD));
   dlSD.addEventListener('click', () => startDownload(sdUrl, 'sd', sdProg, dlSD));
@@ -763,27 +845,11 @@
         iosLoadMsg.textContent = 'Downloading video…';
         iosLoadFill.style.width = '5%';
 
-        const response = await fetch(url, { mode: 'cors' });
-        if (!response.ok) throw new Error('Fetch failed');
-
-        const contentLength = +response.headers.get('content-length') || 0;
-        const reader = response.body.getReader();
-        const chunks = [];
-        let loaded = 0;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          chunks.push(value);
-          loaded += value.length;
-          const pct = contentLength
-            ? Math.min(95, (loaded / contentLength) * 100)
-            : Math.min(90, 5 + loaded / 60000);
+        currentBlob = await fetchAndFix(url, pct => {
           iosLoadFill.style.width = pct + '%';
-        }
+          if (pct >= 92) iosLoadMsg.textContent = 'Fixing audio sync…';
+        });
 
-        iosLoadFill.style.width = '100%';
-        currentBlob = new Blob(chunks, { type: 'video/mp4' });
         const blobUrl = URL.createObjectURL(currentBlob);
 
         iosVideo.src = blobUrl;
@@ -812,28 +878,12 @@
       setBarWidth(progressEl, 8);
 
       try {
-        const response = await fetch(url, { mode: 'cors' });
-        if (!response.ok) throw new Error('Fetch failed: '+response.status);
-
-        const contentLength = +response.headers.get('content-length') || 0;
-        const reader = response.body.getReader();
-        const chunks = [];
-        let loaded = 0;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          chunks.push(value);
-          loaded += value.length;
-          const pct = contentLength
-            ? Math.min(92, (loaded / contentLength) * 100)
-            : Math.min(85, 8 + loaded / 80000);
+        const blob = await fetchAndFix(url, pct => {
           setBarWidth(progressEl, pct);
-        }
+        });
 
         setBarWidth(progressEl, 100);
 
-        const blob    = new Blob(chunks, { type: 'video/mp4' });
         const blobUrl = URL.createObjectURL(blob);
         const a       = document.createElement('a');
         a.href     = blobUrl;
